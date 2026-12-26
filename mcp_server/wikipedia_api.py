@@ -290,7 +290,7 @@ def fetch_descriptions_with_fallback(titles, wiki='en', deadline=None):
     probed are OMITTED from the returned dict so the caller's DB write
     doesn't lock them in as permanently empty; a follow-up call will
     retry them."""
-    out = fetch_short_descriptions(titles, wiki=wiki)
+    out = fetch_short_descriptions(titles, wiki=wiki, deadline=deadline)
     empty_titles = [t for t, d in out.items() if not d]
     if not empty_titles:
         return out
@@ -843,17 +843,20 @@ def fetch_wikidata_qids(titles, wiki='en'):
 # ── Wikipedia description helpers ─────────────────────────────────────────
 
 
-def fetch_short_descriptions(titles, wiki='en'):
+def fetch_short_descriptions(titles, wiki='en', deadline=None):
     """Fetch Wikidata short descriptions for a list of article titles.
 
     Returns a dict mapping each input title to its short description (empty
     string if missing). Uses the pageprops API in batches of 50 and follows
     title normalizations + redirects so titles stored in slightly different
     form still get matched to the canonical page. `wiki` selects the
-    language edition (e.g. 'en', 'de', 'es').
+    language edition (e.g. 'en', 'de', 'es'). Omit batches not started
+    before the monotonic deadline so callers can retry those titles.
     """
-    out = {t: '' for t in titles}
+    out = {}
     for i in range(0, len(titles), 50):
+        if deadline is not None and time.monotonic() >= deadline:
+            break
         batch = titles[i:i + 50]
         data = api_query({
             'titles': '|'.join(batch),
@@ -879,6 +882,5 @@ def fetch_short_descriptions(titles, wiki='en'):
             if title:
                 descs[title] = desc
         for orig, target in chain.items():
-            if descs.get(target):
-                out[orig] = descs[target]
+            out[orig] = descs.get(target) or ''
     return out
