@@ -11,12 +11,33 @@ server.py registers topics_ui at startup).
 
 from __future__ import annotations
 
+from contextlib import contextmanager
 import csv
 import datetime
 import os
+from pathlib import Path
+import uuid
 
 import db
 from wikipedia_api import fetch_descriptions_with_fallback
+
+
+class DescriptionBudgetExceeded(TimeoutError):
+    """Unprobed titles remain after saving this request's progress."""
+
+
+@contextmanager
+def _publish_file(path, **kwargs):
+    # Concurrent downloads must not truncate one another's files or expose
+    # a half-written export to nginx. Keep the regular export permissions.
+    staging = Path(path).with_name(f".{uuid.uuid4().hex}.tmp")
+    stream = staging.open("x", **kwargs)
+    try:
+        with stream:
+            yield stream
+        os.replace(staging, path)
+    finally:
+        staging.unlink(missing_ok=True)
 
 
 def export_dir() -> str:
@@ -39,10 +60,13 @@ def rubric_filename(slug: str) -> str:
 def write_topic_csv(topic_id: int, topic_name: str, wiki: str, *,
                     enriched: bool = False,
                     min_score: int = 0,
-                    scored_only: bool = False) -> dict:
+                    scored_only: bool = False,
+                    deadline: float | None = None) -> dict:
     """Write the topic's CSV (and rubric sidecar for enriched exports) under
     the configured export directory. Returns metadata used by both the MCP
     tool's response shape and the HTTP route.
+    With a monotonic deadline, save progress but don't publish a partial
+    export if there isn't time to probe all missing descriptions.
 
     Keys in the returned dict:
       filename, filepath, article_count, titles, all_articles, descriptions,
@@ -71,8 +95,10 @@ def write_topic_csv(topic_id: int, topic_name: str, wiki: str, *,
             else:
                 descriptions[title] = stored
         if missing:
-            fetched = fetch_descriptions_with_fallback(missing, wiki=wiki)
+            fetched = fetch_descriptions_with_fallback(missing, wiki=wiki, deadline=deadline)
             db.set_descriptions(topic_id, fetched)
+            if len(fetched) < len(missing):
+                raise DescriptionBudgetExceeded
             descriptions.update(fetched)
 
     out_dir = export_dir()
@@ -88,7 +114,7 @@ def write_topic_csv(topic_id: int, topic_name: str, wiki: str, *,
     # header. csv.writer with newline='' emits RFC-4180 CRLF and quotes
     # only when needed.
     if enriched:
-        with open(filepath, "w", encoding="utf-8-sig", newline="") as f:
+        with _publish_file(filepath, encoding="utf-8-sig", newline="") as f:
             writer = csv.writer(f)
             writer.writerow([
                 "title", "wikidata_qid", "description", "score",
@@ -106,7 +132,7 @@ def write_topic_csv(topic_id: int, topic_name: str, wiki: str, *,
                     article.get("created_at") or "",
                 ])
     else:
-        with open(filepath, "w", encoding="utf-8", newline="") as f:
+        with _publish_file(filepath, encoding="utf-8", newline="") as f:
             writer = csv.writer(f)
             for title in titles:
                 writer.writerow([title])
@@ -118,7 +144,7 @@ def write_topic_csv(topic_id: int, topic_name: str, wiki: str, *,
         if rubric:
             rubric_fname = rubric_filename(slug)
             rubric_path = os.path.join(out_dir, rubric_fname)
-            with open(rubric_path, "w", encoding="utf-8") as rf:
+            with _publish_file(rubric_path, encoding="utf-8") as rf:
                 rf.write(f"# Centrality rubric for topic: {topic_name}\n")
                 rf.write(f"# wiki: {wiki}\n")
                 rf.write(f"# exported: {datetime.datetime.now(datetime.timezone.utc).isoformat()}\n")

@@ -19,13 +19,18 @@ from __future__ import annotations
 import datetime
 import html
 import os
+import time
 
+from starlette.concurrency import run_in_threadpool
 from starlette.requests import Request
 from starlette.responses import HTMLResponse, RedirectResponse, Response
 
 import csv_export
 import db
 from oauth import SESSION_COOKIE
+
+# Leave room for an in-flight Wikipedia request before nginx's 300s timeout.
+DOWNLOAD_BUDGET_S = 240
 
 
 def _authenticated_username(request: Request) -> str | None:
@@ -76,8 +81,13 @@ async def topics_download(request: Request) -> Response:
     enriched = request.query_params.get("enriched", "0").lower() in ("1", "true", "yes")
 
     try:
-        result = csv_export.write_topic_csv(
-            topic_id, canonical_name, wiki, enriched=enriched)
+        result = await run_in_threadpool(
+            csv_export.write_topic_csv, topic_id, canonical_name, wiki,
+            enriched=enriched, deadline=time.monotonic() + DOWNLOAD_BUDGET_S)
+    except csv_export.DescriptionBudgetExceeded:
+        return _error_page(
+            "Some descriptions are still pending. Download again to resume.",
+            status=503)
     except Exception as e:  # pragma: no cover — defensive: surface errors
         return _error_page(f"Export failed: {e}", status=500)
 
