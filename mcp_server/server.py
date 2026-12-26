@@ -545,7 +545,7 @@ def start_topic(name: str, wiki: str = "en", fresh: bool = False,
         )
 
     if fresh:
-        db.replace_all_articles(topic_id, {})
+        db.clear_articles(topic_id)
         log_usage(ctx, "start_topic", {"name": name, "wiki": canonical_wiki, "fresh": True},
                   f"cleared {article_count} articles", start_time=_start, note=note)
         return (f"Resumed existing topic '{name}' on {canonical_wiki}.wikipedia.org and "
@@ -579,9 +579,7 @@ def reset_topic(note: str = "", topic: str | None = None, auth_token: str | None
         return err
 
     _, topic_name, _ = _get_topic(ctx)
-    all_articles = db.get_all_articles_dict(topic_id)
-    count = len(all_articles)
-    db.replace_all_articles(topic_id, {})
+    count = db.clear_articles(topic_id)
     log_usage(ctx, "reset_topic", {}, f"cleared {count} articles",
               start_time=_start, note=note)
     return f"Reset topic '{topic_name}'. Removed all {count} articles. Working list is now empty."
@@ -8960,8 +8958,8 @@ def resolve_redirects(dry_run: bool = False, note: str = "",
     if err:
         return err
 
-    all_articles = db.get_all_articles_dict(topic_id)
-    titles = list(all_articles.keys())
+    article_ids = db.get_article_ids(topic_id)
+    titles = list(article_ids)
     redirect_map, missing, complete = _resolve_redirects(titles, wiki=wiki)
     if not complete:
         # Shouldn't happen without a deadline, but surface defensively.
@@ -8969,33 +8967,19 @@ def resolve_redirects(dry_run: bool = False, note: str = "",
 
     canonical_map = _apply_redirect_map(titles, redirect_map)
 
-    # Rebuild the corpus, merging duplicates that resolve to the same
-    # canonical title.
-    new_articles: dict[str, dict] = {}
+    # Keep every original id until write-back, even for merged aliases.
+    new_articles: dict[str, list[int]] = {}
     redirects_applied = 0
-    merged_duplicates = 0
     redirect_samples: list[tuple[str, str]] = []
     missing_samples: list[str] = []
     for title in titles:
-        canonical = canonical_map[title]
-        canonical = normalize_title(canonical)
-        article = all_articles[title]
+        canonical = normalize_title(canonical_map[title])
         if canonical != title and len(redirect_samples) < 20:
             redirect_samples.append((title, canonical))
         if canonical != title:
             redirects_applied += 1
-            article = {**article, 'description': None}
-        if canonical not in new_articles:
-            new_articles[canonical] = article
-        else:
-            merged_duplicates += 1
-            for s in article.get('sources', []) or []:
-                if s not in new_articles[canonical].get('sources', []):
-                    new_articles[canonical].setdefault('sources', []).append(s)
-            if article.get('score') and (
-                    not new_articles[canonical].get('score') or
-                    article['score'] > new_articles[canonical]['score']):
-                new_articles[canonical]['score'] = article['score']
+        new_articles.setdefault(canonical, []).append(article_ids[title])
+    merged_duplicates = len(titles) - len(new_articles)
 
     for t in sorted(missing):
         if len(missing_samples) >= 20:
@@ -9016,7 +9000,7 @@ def resolve_redirects(dry_run: bool = False, note: str = "",
     }
 
     if not dry_run and redirects_applied > 0:
-        db.replace_all_articles(topic_id, new_articles)
+        db.apply_article_cleanup(topic_id, article_ids, new_articles)
         result['committed'] = True
     elif not dry_run:
         result['committed'] = False
@@ -9102,7 +9086,8 @@ def filter_articles(resolve_redirects: bool = True, remove_disambig: bool = True
         return err
 
     deadline = time.monotonic() + max(1, time_budget_s)
-    all_articles = db.get_all_articles_dict(topic_id)
+    article_ids = db.get_article_ids(topic_id)
+    all_articles = {title: [article_id] for title, article_id in article_ids.items()}
     stats = {'before': len(all_articles)}
     phases_completed: list[str] = []
     phases_skipped: list[str] = []
@@ -9181,14 +9166,9 @@ def filter_articles(resolve_redirects: bool = True, remove_disambig: bool = True
             new_articles = {}
             redirected = 0
             removed_missing = 0
-            for title, article in all_articles.items():
-                resolved = title
-                for _ in range(5):
-                    if resolved in redirect_map:
-                        resolved = redirect_map[resolved]
-                    else:
-                        break
-                resolved = normalize_title(resolved)
+            canonical_map = _apply_redirect_map(titles, redirect_map)
+            for title, article_id in article_ids.items():
+                resolved = normalize_title(canonical_map[title])
                 # Drop titles MediaWiki doesn't recognize — no redirect
                 # target, no page. Titles that redirected are in
                 # redirect_map and won't be in missing_titles.
@@ -9197,19 +9177,7 @@ def filter_articles(resolve_redirects: bool = True, remove_disambig: bool = True
                     continue
                 if resolved != title:
                     redirected += 1
-                    # Title changed — the stored description was for the old
-                    # title and may be stale. Invalidate so fetch_descriptions
-                    # refreshes it.
-                    article = {**article, 'description': None}
-                if resolved not in new_articles:
-                    new_articles[resolved] = article
-                else:
-                    for s in article.get('sources', []):
-                        if s not in new_articles[resolved]['sources']:
-                            new_articles[resolved]['sources'].append(s)
-                    if article.get('score') and (not new_articles[resolved].get('score') or
-                            article['score'] > new_articles[resolved]['score']):
-                        new_articles[resolved]['score'] = article['score']
+                new_articles.setdefault(resolved, []).append(article_id)
 
             all_articles = new_articles
             stats['redirects_resolved'] = redirected
@@ -9272,7 +9240,7 @@ def filter_articles(resolve_redirects: bool = True, remove_disambig: bool = True
     stats['timed_out'] = timed_out
 
     # Write back to DB (only the phases that completed applied changes).
-    db.replace_all_articles(topic_id, all_articles)
+    db.apply_article_cleanup(topic_id, article_ids, all_articles)
 
     if timed_out:
         # Tell the AI how to continue: call again with the completed

@@ -1,5 +1,6 @@
 """SQLite persistence layer for topic builder state."""
 
+from contextlib import closing
 import json
 import os
 import re
@@ -1427,20 +1428,87 @@ def update_article_sources(topic_id, title, new_sources):
     conn.close()
 
 
-def replace_all_articles(topic_id, articles_dict):
-    """Replace all articles for a topic (used by filter_articles).
-    articles_dict: {title: {sources: [...], score: int|None, description: str|None}}"""
-    conn = _connect()
-    conn.execute("DELETE FROM articles WHERE topic_id = ?", (topic_id,))
-    for title, data in articles_dict.items():
+def clear_articles(topic_id):
+    """Intentionally discard all articles and their tag memberships."""
+    with closing(_connect()) as conn, conn:
+        removed = conn.execute("DELETE FROM articles WHERE topic_id = ?", (topic_id,))
+        conn.execute("UPDATE topics SET updated_at = datetime('now') WHERE id = ?", (topic_id,))
+        return removed.rowcount
+
+
+def get_article_ids(topic_id):
+    """Snapshot title → id before the potentially long MediaWiki requests."""
+    with closing(_connect()) as conn:
+        return dict(conn.execute("SELECT title, id FROM articles WHERE topic_id = ?", (topic_id,)))
+
+
+def _merge_article(conn, topic_id, keep, alias):
+    """Fold one alias into the surviving row before deleting it."""
+    rows = conn.execute(
+        "SELECT id, sources, score, wikidata_qid FROM articles "
+        "WHERE topic_id = ? AND id IN (?, ?)", (topic_id, keep, alias))
+    by_id = {row['id']: row for row in rows}
+    target, source = by_id[keep], by_id[alias]
+    sources = dict.fromkeys(json.loads(target['sources']) + json.loads(source['sources']))
+    scores = (target['score'], source['score'])
+    score = max((s for s in scores if s is not None), default=None)
+    qid = target['wikidata_qid'] or source['wikidata_qid'] or target['wikidata_qid']
+    conn.execute(
+        "UPDATE articles SET sources = ?, score = ?, wikidata_qid = ? WHERE id = ?",
+        (json.dumps(list(sources)), score, qid, keep))
+
+    # Move distinct tags intact. Only tags present on both rows need a
+    # per-property union; the alias's remaining memberships then cascade.
+    conn.execute(
+        "UPDATE OR IGNORE article_tags SET article_id = ? WHERE topic_id = ? AND article_id = ?",
+        (keep, topic_id, alias))
+    shared = conn.execute(
+        "SELECT a.tag_name, t.properties_json, a.properties_json FROM article_tags a "
+        "JOIN article_tags t ON t.topic_id = a.topic_id AND t.tag_name = a.tag_name "
+        "WHERE a.topic_id = ? AND a.article_id = ? AND t.article_id = ?",
+        (topic_id, alias, keep)).fetchall()
+    for tag, target_props, alias_props in shared:
+        values = {}
+        for prop in json.loads(target_props) + json.loads(alias_props):
+            values.setdefault(prop['slug'], {}).update(dict.fromkeys(prop['value_ids']))
+        merged = [{'slug': slug, 'value_ids': list(ids)} for slug, ids in values.items()]
         conn.execute(
-            "INSERT INTO articles (topic_id, title, score, sources, description) VALUES (?, ?, ?, ?, ?)",
-            (topic_id, title, data.get('score'), json.dumps(data.get('sources', [])),
-             data.get('description'))
-        )
-    conn.execute("UPDATE topics SET updated_at = datetime('now') WHERE id = ?", (topic_id,))
-    conn.commit()
-    conn.close()
+            "UPDATE article_tags SET properties_json = ? "
+            "WHERE topic_id = ? AND article_id = ? AND tag_name = ?",
+            (json.dumps(merged), topic_id, keep, tag))
+
+
+def apply_article_cleanup(topic_id, original_ids, groups):
+    """Apply final title → original article ids, leaving unrelated rows alone.
+
+    Prefer the canonical row, otherwise the oldest id. Keep its creation
+    time and prefer its QID; discard the description only on an actual rename.
+    """
+    removed = set(original_ids.values())
+    renames = []
+    with closing(_connect()) as conn, conn:
+        conn.execute("BEGIN IMMEDIATE")
+        for title, ids in groups.items():
+            keep = original_ids.get(title)
+            if keep not in ids:
+                keep = min(ids)
+                renames.append((title, topic_id, keep))
+            removed.remove(keep)
+            for alias in ids:
+                if alias != keep:
+                    _merge_article(conn, topic_id, keep, alias)
+
+        conn.executemany("DELETE FROM articles WHERE topic_id = ? AND id = ?",
+                         ((topic_id, article_id) for article_id in removed))
+        # A bounded redirect chain can swap two titles. Stage the moving
+        # rows as unique BLOBs, distinct from all TEXT titles in SQLite.
+        conn.executemany(
+            "UPDATE articles SET title = CAST(id AS BLOB) WHERE topic_id = ? AND id = ?",
+            ((topic_id, article_id) for _, _, article_id in renames))
+        conn.executemany(
+            "UPDATE articles SET title = ?, description = NULL WHERE topic_id = ? AND id = ?",
+            renames)
+        conn.execute("UPDATE topics SET updated_at = datetime('now') WHERE id = ?", (topic_id,))
 
 
 def set_descriptions(topic_id, desc_map):
